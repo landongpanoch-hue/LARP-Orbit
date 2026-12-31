@@ -1,0 +1,91 @@
+name: Orbit Windows checks
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Orbit release tag
+        required: true
+        type: string
+        default: v0.12.3
+  push:
+    paths: [.github/workflows/orbit-windows.yml]
+    branches: [main]
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    env:
+      ORBIT_TAG: ${{ inputs.tag || github.event.release.tag_name || 'v0.12.2' }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      OPENBLAS_NUM_THREADS: '1'
+    steps:
+      - name: Verify the three public release archives
+        id: verified
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:ORBIT_TAG -cnotmatch '^v[0-9]+[.][0-9]+[.][0-9]+$') { throw 'Expected a version tag' }
+          $v = $env:ORBIT_TAG.Substring(1)
+          $base = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:ORBIT_TAG"
+          $release = Invoke-RestMethod -Uri $base -Headers @{ Authorization="Bearer $env:GH_TOKEN" }
+          if ($release.draft -or $release.tag_name -cne $env:ORBIT_TAG) { throw 'Expected a published release' }
+          foreach ($kind in @('Player','Server','Python')) {
+            $file = "LARP-Orbit-$kind-$v.zip"
+            $asset = @($release.assets | Where-Object { $_.name -ceq $file -and $_.state -eq 'uploaded' })
+            if ($asset.Count -ne 1 -or $asset[0].digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "Missing verified asset for $kind" }
+            $url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:ORBIT_TAG/$file"
+            Invoke-WebRequest -Uri $url -OutFile $file -MaximumRetryCount 2
+            $hash = (Get-FileHash -Algorithm SHA256 $file).Hash.ToLower()
+            if ("sha256:$hash" -cne $asset[0].digest) { throw "Digest mismatch for $kind" }
+            Write-Host "$file $hash"
+            [System.IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $pwd $file), (Join-Path $pwd $kind))
+            if ((Get-Content "$kind/larp/version.py" -Raw).Trim() -cne "VERSION = '$v'") { throw 'Wrong version' }
+          }
+          Write-Host ([Environment]::OSVersion.VersionString)
+      - name: Launch and close both Windows apps twice in an empty profile
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'orbit-isolated'
+          $v = $env:ORBIT_TAG.Substring(1)
+          foreach ($kind in @('Server','Player')) {
+            foreach ($cycle in 1,2) {
+              $exe = Join-Path $pwd "$kind/LARP Poker $kind.exe"
+              Start-Process -FilePath $exe -WorkingDirectory "$pwd/$kind"
+              $window = $null
+              foreach ($attempt in 1..60) {
+                Start-Sleep -Milliseconds 500
+                $window = Get-Process | Where-Object { $_.MainWindowTitle -like "LARP Poker*$kind $v" } | Select-Object -First 1
+                if ($window) { break }
+              }
+              if (!$window) { throw "No $kind window found" }
+              if (!$window.CloseMainWindow() -or !$window.WaitForExit(15000)) { throw "Failed to close $kind" }
+              Write-Host "$kind $v startup and shutdown $cycle passed"
+            }
+          }
+      - name: Run offline regression tests against the release
+        if: always() && !cancelled() && steps.verified.outcome == 'success'
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'orbit-tests'
+          $env:TCL_LIBRARY = "$pwd/Player/runtime/tcl/tcl8.6"
+          $env:TK_LIBRARY = "$pwd/Player/runtime/tcl/tk8.6"
+          $exe = "$pwd/Player/runtime/python.exe"
+          Set-Location Python
+          & $exe -B -m unittest discover -s tests
+          if ($LASTEXITCODE) { throw 'Regression tests failed' }
+      - name: Check synthetic window capture, resize and recovery
+        if: always() && !cancelled() && steps.verified.outcome == 'success'
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'orbit-fixtures'
+          $env:TCL_LIBRARY = "$pwd/Player/runtime/tcl/tcl8.6"
+          $env:TK_LIBRARY = "$pwd/Player/runtime/tcl/tk8.6"
+          Set-Location Player
+          & ./runtime/python.exe -B tests/windows_check122.py --synthetic-only --scale 100 --windows 4 --samples 12 --methods print auto
+          if ($LASTEXITCODE) { throw 'Windows capture checks failed' }
