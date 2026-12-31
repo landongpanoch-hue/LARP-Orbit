@@ -19,7 +19,7 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 15
     env:
-      ORBIT_TAG: ${{ inputs.tag || github.event.release.tag_name || 'v0.12.2' }}
+      ORBIT_TAG: ${{ inputs.tag || github.event.release.tag_name || 'v0.12.3' }}
       PYTHONDONTWRITEBYTECODE: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
@@ -68,6 +68,25 @@ jobs:
               Write-Host "$kind $v startup and shutdown $cycle passed"
             }
           }
+      - name: Check synthetic window capture, resize and recovery
+        if: always() && !cancelled() && steps.verified.outcome == 'success'
+        shell: pwsh
+        run: |
+          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'orbit-fixtures'
+          $env:TCL_LIBRARY = "$pwd/Player/runtime/tcl/tcl8.6"
+          $env:TK_LIBRARY = "$pwd/Player/runtime/tcl/tk8.6"
+          Set-Location Player
+          @'
+          import faulthandler, runpy, sys
+          from pathlib import Path
+          faulthandler.enable()
+          faulthandler.dump_traceback_later(105, exit=True)
+          sys.path.insert(0, str(Path('tests').resolve()))
+          print('Starting synthetic capture checks with a 105 second deadline', flush=True)
+          runpy.run_path('tests/windows_check122.py', run_name='__main__')
+          '@ | Set-Content -Encoding utf8 -Path "$env:RUNNER_TEMP/guard.py"
+          & ./runtime/python.exe -B -u "$env:RUNNER_TEMP/guard.py" --synthetic-only --scale 100 --windows 4 --samples 12 --methods print auto
+          if ($LASTEXITCODE) { throw 'Windows capture checks failed' }
       - name: Run offline regression tests against the release
         if: always() && !cancelled() && steps.verified.outcome == 'success'
         shell: pwsh
@@ -77,15 +96,5 @@ jobs:
           $env:TK_LIBRARY = "$pwd/Player/runtime/tcl/tk8.6"
           $exe = "$pwd/Player/runtime/python.exe"
           Set-Location Python
-          & $exe -B -m unittest discover -s tests
+          & $exe -B -m unittest discover -s tests -v
           if ($LASTEXITCODE) { throw 'Regression tests failed' }
-      - name: Check synthetic window capture, resize and recovery
-        if: always() && !cancelled() && steps.verified.outcome == 'success'
-        shell: pwsh
-        run: |
-          $env:LOCALAPPDATA = Join-Path $env:RUNNER_TEMP 'orbit-fixtures'
-          $env:TCL_LIBRARY = "$pwd/Player/runtime/tcl/tcl8.6"
-          $env:TK_LIBRARY = "$pwd/Player/runtime/tcl/tk8.6"
-          Set-Location Player
-          & ./runtime/python.exe -B tests/windows_check122.py --synthetic-only --scale 100 --windows 4 --samples 12 --methods print auto
-          if ($LASTEXITCODE) { throw 'Windows capture checks failed' }
